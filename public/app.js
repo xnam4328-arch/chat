@@ -105,6 +105,25 @@ let typingStopTimer = null;
 let isSendingTyping = false;
 let discoverDebounce = null;
 let chatSearchDebounce = null;
+let deferredInstallPrompt = null;
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  });
+}
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  if (state.user) updateNavBadges();
+});
+
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  if (state.user) updateNavBadges();
+  showToast('Đã cài đặt ZChat thành ứng dụng! 🎉', 'success');
+});
 
 const appEl = document.getElementById('app');
 const modalRoot = document.getElementById('modal-root');
@@ -953,6 +972,12 @@ function renderTopbar() {
     </nav>
 
     <div class="topbar-right">
+      ${deferredInstallPrompt ? `
+        <button class="btn btn-soft btn-sm" id="btn-install-pwa" title="Cài đặt ZChat như ứng dụng">
+          <span class="icon sm">${ICONS.download}</span>
+          <span>Cài App</span>
+        </button>
+      ` : ''}
       <button class="icon-btn" id="btn-customize-ui" title="Tùy chỉnh giao diện & thanh công cụ">
         <span class="icon">${ICONS.palette}</span>
       </button>
@@ -1051,6 +1076,15 @@ function renderRail() {
 }
 
 function bindUtilityButtons() {
+  document.getElementById('btn-install-pwa')?.addEventListener('click', async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    const choice = await deferredInstallPrompt.userChoice.catch(() => null);
+    if (choice?.outcome === 'accepted') {
+      deferredInstallPrompt = null;
+      updateNavBadges();
+    }
+  });
   document.getElementById('btn-open-profile')?.addEventListener('click', openProfileModal);
   document.getElementById('btn-customize-ui')?.addEventListener('click', openCustomizeModal);
   document.getElementById('btn-toggle-sound')?.addEventListener('click', () => {
