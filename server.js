@@ -145,6 +145,22 @@ function getConversationMemberIds(conversationId) {
   `).all(conversationId).map((r) => r.user_id);
 }
 
+function hasBlocked(blockerId, blockedId) {
+  return Boolean(db.prepare('SELECT 1 FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?').get(blockerId, blockedId));
+}
+
+function isBlockedBetween(a, b) {
+  return Boolean(db.prepare(`
+    SELECT 1 FROM blocked_users
+    WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)
+  `).get(a, b, b, a));
+}
+
+function isMessageSavedByUser(messageId, userId) {
+  if (!userId) return false;
+  return Boolean(db.prepare('SELECT 1 FROM saved_messages WHERE user_id = ? AND message_id = ?').get(userId, messageId));
+}
+
 function getMessageReactions(messageId) {
   return db.prepare(`
     SELECT r.user_id, r.emoji, u.display_name, u.avatar_color, u.avatar_url
@@ -161,7 +177,7 @@ function getMessageReactions(messageId) {
   }));
 }
 
-function serializeMessageRow(row) {
+function serializeMessageRow(row, currentUserId = 0) {
   if (!row) return null;
   let sender = null;
   if (row.sender_id) {
@@ -208,13 +224,14 @@ function serializeMessageRow(row) {
     replyToId: row.reply_to_id,
     replyTo,
     isRecalled: Boolean(row.is_recalled),
+    isSaved: currentUserId ? isMessageSavedByUser(row.id, currentUserId) : false,
     reactions: row.is_recalled ? [] : getMessageReactions(row.id),
     createdAt: row.created_at,
     editedAt: row.edited_at || null,
   };
 }
 
-function getSerializedMessage(messageId) {
+function getSerializedMessage(messageId, currentUserId = 0) {
   const row = db.prepare(`
     SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name,
            u.avatar_color AS sender_avatar_color, u.avatar_url AS sender_avatar_url
@@ -222,7 +239,7 @@ function getSerializedMessage(messageId) {
     LEFT JOIN users u ON u.id = m.sender_id
     WHERE m.id = ?
   `).get(messageId);
-  return serializeMessageRow(row);
+  return serializeMessageRow(row, currentUserId);
 }
 
 function serializeConversationForUser(conversationId, userId) {
@@ -230,7 +247,7 @@ function serializeConversationForUser(conversationId, userId) {
   if (!conv) return null;
 
   const memberRows = db.prepare(`
-    SELECT cm.role, cm.last_read_message_id, cm.muted, cm.joined_at,
+    SELECT cm.role, cm.last_read_message_id, cm.muted, cm.cleared_before_id, cm.is_hidden, cm.joined_at,
            u.id, u.username, u.display_name, u.bio, u.avatar_color, u.avatar_url, u.last_seen_at
     FROM conversation_members cm
     JOIN users u ON u.id = cm.user_id
@@ -252,28 +269,37 @@ function serializeConversationForUser(conversationId, userId) {
     ? members.find((m) => m.id !== userId) || members[0]
     : null;
 
+  const clearedBefore = meMember.cleared_before_id || 0;
+
   const lastMsgRow = db.prepare(`
     SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name,
            u.avatar_color AS sender_avatar_color, u.avatar_url AS sender_avatar_url
     FROM messages m
     LEFT JOIN users u ON u.id = m.sender_id
     WHERE m.conversation_id = ?
+      AND m.id > ?
+      AND NOT EXISTS (SELECT 1 FROM deleted_messages dm WHERE dm.message_id = m.id AND dm.user_id = ?)
     ORDER BY m.id DESC
     LIMIT 1
-  `).get(conversationId);
+  `).get(conversationId, clearedBefore, userId);
 
   const unreadCount = db.prepare(`
     SELECT COUNT(*) AS count
-    FROM messages
-    WHERE conversation_id = ?
-      AND id > ?
-      AND type != 'system'
-      AND (sender_id IS NULL OR sender_id != ?)
-  `).get(conversationId, meMember.last_read_message_id || 0, userId).count;
+    FROM messages m
+    WHERE m.conversation_id = ?
+      AND m.id > ?
+      AND m.id > ?
+      AND m.type != 'system'
+      AND (m.sender_id IS NULL OR m.sender_id != ?)
+      AND NOT EXISTS (SELECT 1 FROM deleted_messages dm WHERE dm.message_id = m.id AND dm.user_id = ?)
+  `).get(conversationId, meMember.last_read_message_id || 0, clearedBefore, userId, userId).count;
 
-  const pinnedMessage = conv.pinned_message_id
-    ? getSerializedMessage(conv.pinned_message_id)
+  const pinnedMessage = conv.pinned_message_id && conv.pinned_message_id > clearedBefore
+    ? getSerializedMessage(conv.pinned_message_id, userId)
     : null;
+
+  const blockedByMe = otherUser ? hasBlocked(userId, otherUser.id) : false;
+  const blockedMe = otherUser ? hasBlocked(otherUser.id, userId) : false;
 
   return {
     id: conv.id,
@@ -286,8 +312,10 @@ function serializeConversationForUser(conversationId, userId) {
     memberCount: members.length,
     myRole: meMember.role,
     muted: Boolean(meMember.muted),
+    blockedByMe,
+    blockedMe,
     lastReadMessageId: meMember.last_read_message_id || 0,
-    lastMessage: serializeMessageRow(lastMsgRow),
+    lastMessage: serializeMessageRow(lastMsgRow, userId),
     unreadCount,
     pinnedMessage,
     createdBy: conv.created_by,
@@ -301,7 +329,7 @@ function listConversationsForUser(userId) {
     SELECT c.id
     FROM conversations c
     JOIN conversation_members cm ON cm.conversation_id = c.id
-    WHERE cm.user_id = ?
+    WHERE cm.user_id = ? AND cm.is_hidden = 0
     ORDER BY c.updated_at DESC, c.id DESC
   `).all(userId);
   return rows.map((r) => serializeConversationForUser(r.id, userId)).filter(Boolean);
@@ -335,6 +363,20 @@ function createSystemMessage(conversationId, content) {
 function createAndBroadcastMessage(userId, conversationId, payload) {
   if (!isMember(conversationId, userId)) {
     throw Object.assign(new Error('Bạn không thuộc cuộc trò chuyện này'), { status: 403 });
+  }
+
+  const convRow = db.prepare('SELECT type FROM conversations WHERE id = ?').get(conversationId);
+  if (convRow?.type === 'direct') {
+    const memberIds = getConversationMemberIds(conversationId);
+    const otherId = memberIds.find((id) => id !== userId);
+    if (otherId) {
+      if (hasBlocked(userId, otherId)) {
+        throw Object.assign(new Error('Bạn đã chặn người này. Hãy bỏ chặn để tiếp tục nhắn tin.'), { status: 403 });
+      }
+      if (hasBlocked(otherId, userId)) {
+        throw Object.assign(new Error('Bạn không thể gửi tin nhắn cho người dùng này.'), { status: 403 });
+      }
+    }
   }
 
   const type = ['text', 'image', 'file'].includes(payload.type) ? payload.type : 'text';
@@ -380,13 +422,14 @@ function createAndBroadcastMessage(userId, conversationId, payload) {
   const messageId = Number(info.lastInsertRowid);
 
   db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(now, conversationId);
+  db.prepare('UPDATE conversation_members SET is_hidden = 0 WHERE conversation_id = ?').run(conversationId);
   db.prepare(`
     UPDATE conversation_members
     SET last_read_message_id = CASE WHEN last_read_message_id < ? THEN ? ELSE last_read_message_id END
     WHERE conversation_id = ? AND user_id = ?
   `).run(messageId, messageId, conversationId, userId);
 
-  const msg = getSerializedMessage(messageId);
+  const msg = getSerializedMessage(messageId, userId);
   const memberIds = getConversationMemberIds(conversationId);
   for (const uid of memberIds) {
     io.to(`user:${uid}`).emit('message:new', msg);
@@ -845,6 +888,8 @@ app.post('/api/conversations/direct', requireAuth, (req, res) => {
     db.prepare('INSERT INTO conversation_members (conversation_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)').run(convId, targetId, 'member', now);
     conv = { id: convId };
     emitConversationUpdateToMembers(convId);
+  } else {
+    db.prepare('UPDATE conversation_members SET is_hidden = 0 WHERE conversation_id = ? AND user_id = ?').run(conv.id, req.userId);
   }
 
   res.json({ conversation: serializeConversationForUser(conv.id, req.userId) });
@@ -984,14 +1029,36 @@ app.post('/api/conversations/:id/leave', requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
-// ==================== MESSAGE & MEDIA ROUTES ====================
-
-app.get('/api/conversations/:id/messages', requireAuth, (req, res) => {
+app.delete('/api/conversations/:id', requireAuth, (req, res) => {
   const convId = Number(req.params.id);
   if (!isMember(convId, req.userId)) {
     res.status(403).json({ error: 'Bạn không thuộc cuộc trò chuyện này' });
     return;
   }
+  const latest = db.prepare('SELECT MAX(id) AS maxId FROM messages WHERE conversation_id = ?').get(convId);
+  const maxId = latest?.maxId || 0;
+  db.prepare(`
+    UPDATE conversation_members
+    SET cleared_before_id = CASE WHEN cleared_before_id < ? THEN ? ELSE cleared_before_id END,
+        last_read_message_id = CASE WHEN last_read_message_id < ? THEN ? ELSE last_read_message_id END,
+        is_hidden = 1
+    WHERE conversation_id = ? AND user_id = ?
+  `).run(maxId, maxId, maxId, maxId, convId, req.userId);
+
+  io.to(`user:${req.userId}`).emit('conversation:removed', { conversationId: convId });
+  res.json({ ok: true, conversationId: convId });
+});
+
+// ==================== MESSAGE & MEDIA ROUTES ====================
+
+app.get('/api/conversations/:id/messages', requireAuth, (req, res) => {
+  const convId = Number(req.params.id);
+  const mem = db.prepare('SELECT cleared_before_id FROM conversation_members WHERE conversation_id = ? AND user_id = ?').get(convId, req.userId);
+  if (!mem) {
+    res.status(403).json({ error: 'Bạn không thuộc cuộc trò chuyện này' });
+    return;
+  }
+  const clearedBefore = mem.cleared_before_id || 0;
   const limit = Math.min(Math.max(Number(req.query.limit) || 40, 1), 100);
   const before = Number(req.query.before) || 0;
 
@@ -1001,28 +1068,31 @@ app.get('/api/conversations/:id/messages', requireAuth, (req, res) => {
                u.avatar_color AS sender_avatar_color, u.avatar_url AS sender_avatar_url
         FROM messages m
         LEFT JOIN users u ON u.id = m.sender_id
-        WHERE m.conversation_id = ? AND m.id < ?
+        WHERE m.conversation_id = ? AND m.id > ? AND m.id < ?
+          AND NOT EXISTS (SELECT 1 FROM deleted_messages dm WHERE dm.message_id = m.id AND dm.user_id = ?)
         ORDER BY m.id DESC
         LIMIT ?
-      `).all(convId, before, limit)
+      `).all(convId, clearedBefore, before, req.userId, limit)
     : db.prepare(`
         SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name,
                u.avatar_color AS sender_avatar_color, u.avatar_url AS sender_avatar_url
         FROM messages m
         LEFT JOIN users u ON u.id = m.sender_id
-        WHERE m.conversation_id = ?
+        WHERE m.conversation_id = ? AND m.id > ?
+          AND NOT EXISTS (SELECT 1 FROM deleted_messages dm WHERE dm.message_id = m.id AND dm.user_id = ?)
         ORDER BY m.id DESC
         LIMIT ?
-      `).all(convId, limit);
+      `).all(convId, clearedBefore, req.userId, limit);
 
   const hasMore = rows.length === limit;
-  const messages = rows.reverse().map(serializeMessageRow);
+  const messages = rows.reverse().map((r) => serializeMessageRow(r, req.userId));
   res.json({ messages, hasMore });
 });
 
 app.get('/api/conversations/:id/search', requireAuth, (req, res) => {
   const convId = Number(req.params.id);
-  if (!isMember(convId, req.userId)) {
+  const mem = db.prepare('SELECT cleared_before_id FROM conversation_members WHERE conversation_id = ? AND user_id = ?').get(convId, req.userId);
+  if (!mem) {
     res.status(403).json({ error: 'Bạn không thuộc cuộc trò chuyện này' });
     return;
   }
@@ -1038,27 +1108,32 @@ app.get('/api/conversations/:id/search', requireAuth, (req, res) => {
     FROM messages m
     LEFT JOIN users u ON u.id = m.sender_id
     WHERE m.conversation_id = ?
+      AND m.id > ?
       AND m.is_recalled = 0
       AND m.type != 'system'
+      AND NOT EXISTS (SELECT 1 FROM deleted_messages dm WHERE dm.message_id = m.id AND dm.user_id = ?)
       AND (m.content LIKE ? OR m.attachment_name LIKE ?)
     ORDER BY m.id DESC
     LIMIT 40
-  `).all(convId, like, like);
-  res.json({ messages: rows.map(serializeMessageRow) });
+  `).all(convId, mem.cleared_before_id || 0, req.userId, like, like);
+  res.json({ messages: rows.map((r) => serializeMessageRow(r, req.userId)) });
 });
 
 app.get('/api/conversations/:id/media', requireAuth, (req, res) => {
   const convId = Number(req.params.id);
-  if (!isMember(convId, req.userId)) {
+  const mem = db.prepare('SELECT cleared_before_id FROM conversation_members WHERE conversation_id = ? AND user_id = ?').get(convId, req.userId);
+  if (!mem) {
     res.status(403).json({ error: 'Bạn không thuộc cuộc trò chuyện này' });
     return;
   }
+  const clearedBefore = mem.cleared_before_id || 0;
   const images = db.prepare(`
     SELECT id, attachment_url, attachment_name, attachment_size, created_at
-    FROM messages
-    WHERE conversation_id = ? AND type = 'image' AND is_recalled = 0
-    ORDER BY id DESC LIMIT 36
-  `).all(convId).map((r) => ({
+    FROM messages m
+    WHERE m.conversation_id = ? AND m.id > ? AND m.type = 'image' AND m.is_recalled = 0
+      AND NOT EXISTS (SELECT 1 FROM deleted_messages dm WHERE dm.message_id = m.id AND dm.user_id = ?)
+    ORDER BY m.id DESC LIMIT 36
+  `).all(convId, clearedBefore, req.userId).map((r) => ({
     id: r.id,
     url: r.attachment_url,
     name: r.attachment_name,
@@ -1068,10 +1143,11 @@ app.get('/api/conversations/:id/media', requireAuth, (req, res) => {
 
   const files = db.prepare(`
     SELECT id, attachment_url, attachment_name, attachment_size, attachment_mime, created_at
-    FROM messages
-    WHERE conversation_id = ? AND type = 'file' AND is_recalled = 0
-    ORDER BY id DESC LIMIT 36
-  `).all(convId).map((r) => ({
+    FROM messages m
+    WHERE m.conversation_id = ? AND m.id > ? AND m.type = 'file' AND m.is_recalled = 0
+      AND NOT EXISTS (SELECT 1 FROM deleted_messages dm WHERE dm.message_id = m.id AND dm.user_id = ?)
+    ORDER BY m.id DESC LIMIT 36
+  `).all(convId, clearedBefore, req.userId).map((r) => ({
     id: r.id,
     url: r.attachment_url,
     name: r.attachment_name,
@@ -1093,10 +1169,14 @@ app.get('/api/media/all', requireAuth, (req, res) => {
     JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = ?
     JOIN conversations c ON c.id = m.conversation_id
     LEFT JOIN users u ON u.id = m.sender_id
-    WHERE m.type IN ('image', 'file') AND m.is_recalled = 0 AND m.attachment_url IS NOT NULL
+    WHERE m.type IN ('image', 'file')
+      AND m.is_recalled = 0
+      AND m.attachment_url IS NOT NULL
+      AND m.id > cm.cleared_before_id
+      AND NOT EXISTS (SELECT 1 FROM deleted_messages dm WHERE dm.message_id = m.id AND dm.user_id = ?)
     ORDER BY m.id DESC
     LIMIT 120
-  `).all(req.userId);
+  `).all(req.userId, req.userId);
 
   const items = rows.map((r) => ({
     id: r.id,
@@ -1252,6 +1332,117 @@ app.post('/api/messages/:id/recall', requireAuth, (req, res) => {
     });
   }
   res.json({ ok: true, messageId });
+});
+
+app.delete('/api/messages/:id', requireAuth, (req, res) => {
+  const messageId = Number(req.params.id);
+  const msg = db.prepare('SELECT id, conversation_id FROM messages WHERE id = ?').get(messageId);
+  if (!msg || !isMember(msg.conversation_id, req.userId)) {
+    res.status(404).json({ error: 'Không tìm thấy tin nhắn' });
+    return;
+  }
+  db.prepare('INSERT OR IGNORE INTO deleted_messages (message_id, user_id, deleted_at) VALUES (?, ?, ?)').run(messageId, req.userId, Date.now());
+  const conv = serializeConversationForUser(msg.conversation_id, req.userId);
+  if (conv) io.to(`user:${req.userId}`).emit('conversation:updated', conv);
+  res.json({ ok: true, messageId, conversationId: msg.conversation_id });
+});
+
+// ==================== SAVED MESSAGES (PRIVATE ARCHIVE) ====================
+
+app.get('/api/saved-messages', requireAuth, (req, res) => {
+  const rows = db.prepare(`
+    SELECT sm.id AS saved_id, sm.created_at AS saved_at,
+           m.*, c.type AS conv_type, c.name AS conv_name,
+           u.username AS sender_username, u.display_name AS sender_display_name,
+           u.avatar_color AS sender_avatar_color, u.avatar_url AS sender_avatar_url
+    FROM saved_messages sm
+    JOIN messages m ON m.id = sm.message_id
+    JOIN conversations c ON c.id = m.conversation_id
+    LEFT JOIN users u ON u.id = m.sender_id
+    WHERE sm.user_id = ? AND m.is_recalled = 0
+    ORDER BY sm.id DESC
+    LIMIT 120
+  `).all(req.userId);
+
+  const items = rows.map((r) => ({
+    savedId: r.saved_id,
+    savedAt: r.saved_at,
+    convName: r.conv_name || (r.sender_display_name ? `Trò chuyện với ${r.sender_display_name}` : 'Trò chuyện'),
+    message: serializeMessageRow(r, req.userId),
+  }));
+  res.json({ items });
+});
+
+app.post('/api/messages/:id/save', requireAuth, (req, res) => {
+  const messageId = Number(req.params.id);
+  const msg = db.prepare('SELECT id, conversation_id, is_recalled, type FROM messages WHERE id = ?').get(messageId);
+  if (!msg || !isMember(msg.conversation_id, req.userId)) {
+    res.status(404).json({ error: 'Không tìm thấy tin nhắn' });
+    return;
+  }
+  if (msg.is_recalled || msg.type === 'system') {
+    res.status(400).json({ error: 'Không thể lưu tin nhắn này' });
+    return;
+  }
+  const existing = db.prepare('SELECT id FROM saved_messages WHERE user_id = ? AND message_id = ?').get(req.userId, messageId);
+  if (existing) {
+    db.prepare('DELETE FROM saved_messages WHERE id = ?').run(existing.id);
+    res.json({ saved: false, messageId });
+    return;
+  }
+  db.prepare('INSERT INTO saved_messages (user_id, message_id, created_at) VALUES (?, ?, ?)').run(req.userId, messageId, Date.now());
+  res.status(201).json({ saved: true, messageId });
+});
+
+app.delete('/api/saved-messages/:id', requireAuth, (req, res) => {
+  const savedId = Number(req.params.id);
+  const row = db.prepare('SELECT id, message_id FROM saved_messages WHERE id = ? AND user_id = ?').get(savedId, req.userId);
+  if (!row) {
+    res.status(404).json({ error: 'Không tìm thấy mục đã lưu' });
+    return;
+  }
+  db.prepare('DELETE FROM saved_messages WHERE id = ?').run(savedId);
+  res.json({ ok: true, savedId, messageId: row.message_id });
+});
+
+// ==================== BLOCKED USERS ROUTES ====================
+
+app.get('/api/blocks', requireAuth, (req, res) => {
+  const users = db.prepare(`
+    SELECT u.id, u.username, u.email, u.email_verified, u.display_name, u.bio, u.avatar_color, u.avatar_url, u.last_seen_at, u.created_at, b.created_at AS blocked_at
+    FROM blocked_users b
+    JOIN users u ON u.id = b.blocked_id
+    WHERE b.blocker_id = ?
+    ORDER BY b.created_at DESC
+  `).all(req.userId).map((r) => ({ ...serializeUser(r), blockedAt: r.blocked_at }));
+  res.json({ users });
+});
+
+app.post('/api/blocks', requireAuth, (req, res) => {
+  const targetId = Number(req.body?.userId);
+  if (!targetId || targetId === req.userId) {
+    res.status(400).json({ error: 'Người dùng không hợp lệ' });
+    return;
+  }
+  const target = getUserRow(targetId);
+  if (!target) {
+    res.status(404).json({ error: 'Không tìm thấy người dùng' });
+    return;
+  }
+  db.prepare('INSERT OR IGNORE INTO blocked_users (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)').run(req.userId, targetId, Date.now());
+  const key = makeDirectKey(req.userId, targetId);
+  const conv = db.prepare('SELECT id FROM conversations WHERE direct_key = ?').get(key);
+  if (conv) emitConversationUpdateToMembers(conv.id);
+  res.status(201).json({ ok: true, userId: targetId });
+});
+
+app.delete('/api/blocks/:userId', requireAuth, (req, res) => {
+  const targetId = Number(req.params.userId);
+  db.prepare('DELETE FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?').run(req.userId, targetId);
+  const key = makeDirectKey(req.userId, targetId);
+  const conv = db.prepare('SELECT id FROM conversations WHERE direct_key = ?').get(key);
+  if (conv) emitConversationUpdateToMembers(conv.id);
+  res.json({ ok: true, userId: targetId });
 });
 
 // ==================== UPLOAD ROUTE ====================

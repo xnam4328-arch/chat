@@ -72,9 +72,11 @@ const state = {
   // Workspace UI
   railTab: 'chats', // 'chats' | 'groups' | 'contacts' | 'vault'
   convFilter: 'all',
-  vaultFilter: 'all', // 'all' | 'image' | 'file'
+  vaultFilter: 'all', // 'all' | 'image' | 'file' | 'saved'
   vaultItems: [],
+  savedItems: [],
   vaultLoading: false,
+  blockedUsers: [],
   sidebarQuery: '',
   mobileChatOpen: false,
   showInfoPanel: window.innerWidth > 1280,
@@ -419,6 +421,7 @@ function connectSocket() {
     if (conv.id === state.activeConvId) {
       updateChatHeader();
       updatePinnedBar();
+      renderComposer();
       if (state.showInfoPanel) updateInfoPanel();
     }
   });
@@ -510,13 +513,30 @@ async function loadVaultMedia() {
   state.vaultLoading = true;
   if (state.railTab === 'vault') updateSidebarList();
   try {
-    const data = await api('/api/media/all');
-    state.vaultItems = data.items || [];
+    const [mediaRes, savedRes] = await Promise.all([
+      api('/api/media/all'),
+      api('/api/saved-messages'),
+    ]);
+    state.vaultItems = mediaRes.items || [];
+    state.savedItems = savedRes.items || [];
   } catch {
     state.vaultItems = [];
+    state.savedItems = [];
   } finally {
     state.vaultLoading = false;
     if (state.railTab === 'vault') updateSidebarList();
+  }
+}
+
+async function loadBlockedUsers() {
+  try {
+    const data = await api('/api/blocks');
+    state.blockedUsers = data.users || [];
+  } catch {
+    state.blockedUsers = [];
+  }
+  if (state.railTab === 'contacts' && state.contactSubTab === 'blocked') {
+    updateSidebarList();
   }
 }
 
@@ -1151,6 +1171,7 @@ function renderSidebarHeader() {
         <button class="filter-tab ${state.vaultFilter === 'all' ? 'active' : ''}" data-vfilter="all">Tất cả</button>
         <button class="filter-tab ${state.vaultFilter === 'image' ? 'active' : ''}" data-vfilter="image">Hình ảnh</button>
         <button class="filter-tab ${state.vaultFilter === 'file' ? 'active' : ''}" data-vfilter="file">Tệp tin</button>
+        <button class="filter-tab ${state.vaultFilter === 'saved' ? 'active' : ''}" data-vfilter="saved">Đã lưu riêng</button>
       </div>
     `;
     document.getElementById('vault-search')?.addEventListener('input', (e) => {
@@ -1182,6 +1203,7 @@ function renderSidebarHeader() {
         <button class="filter-tab ${state.contactSubTab === 'friends' ? 'active' : ''}" data-ctab="friends">Bạn bè (${state.friendsData.friends.length})</button>
         <button class="filter-tab ${state.contactSubTab === 'requests' ? 'active' : ''}" data-ctab="requests">Lời mời${reqs ? ` (${reqs})` : ''}</button>
         <button class="filter-tab ${state.contactSubTab === 'discover' ? 'active' : ''}" data-ctab="discover">Tìm mới</button>
+        <button class="filter-tab ${state.contactSubTab === 'blocked' ? 'active' : ''}" data-ctab="blocked">Đã chặn</button>
       </div>
     `;
     document.getElementById('contact-search')?.addEventListener('input', (e) => {
@@ -1202,6 +1224,8 @@ function renderSidebarHeader() {
         updateSidebarList();
         if (state.contactSubTab === 'discover') {
           loadDiscoverUsers(state.discoverQuery);
+        } else if (state.contactSubTab === 'blocked') {
+          loadBlockedUsers();
         }
       });
     });
@@ -1266,10 +1290,60 @@ function updateSidebarList() {
 
   if (state.railTab === 'vault') {
     if (state.vaultLoading) {
-      list.innerHTML = `<div class="empty-list">Đang tải kho ảnh & tệp...</div>`;
+      list.innerHTML = `<div class="empty-list">Đang tải kho lưu trữ...</div>`;
       return;
     }
     const q = state.sidebarQuery.trim().toLowerCase();
+
+    if (state.vaultFilter === 'saved') {
+      const saved = state.savedItems.filter((it) => {
+        if (!q) return true;
+        const m = it.message;
+        const hay = `${m.content || ''} ${m.attachmentName || ''} ${m.sender?.displayName || ''} ${it.convName || ''}`.toLowerCase();
+        return hay.includes(q);
+      });
+      if (saved.length === 0) {
+        list.innerHTML = `<div class="empty-list">Chưa có tin nhắn nào trong kho lưu trữ riêng.<br/>Hãy rê chuột vào tin nhắn bất kỳ và bấm biểu tượng <b>Lưu</b>.</div>`;
+        return;
+      }
+      list.innerHTML = `<div class="saved-list">
+        ${saved.map((it) => {
+          const m = it.message;
+          return `
+            <div class="saved-card">
+              <div class="saved-card-top">
+                <span><span class="saved-card-sender">${escapeHtml(m.sender?.displayName || 'Hệ thống')}</span> · ${escapeHtml(it.convName)}</span>
+                <button class="icon-btn" data-remove-saved="${it.savedId}" title="Bỏ khỏi kho lưu trữ" style="width:24px;height:24px;"><span class="icon sm">${ICONS.x}</span></button>
+              </div>
+              ${m.type === 'image' ? `<img class="saved-card-img" src="${escapeHtml(m.attachmentUrl)}" data-lightbox-src="${escapeHtml(m.attachmentUrl)}" alt="" />` : ''}
+              ${m.type === 'file' ? `<a class="file-row" href="${escapeHtml(m.attachmentUrl)}" target="_blank" download="${escapeHtml(m.attachmentName || 'file')}"><span class="icon sm" style="color:var(--brand)">${ICONS.file}</span><span class="file-row-name">${escapeHtml(m.attachmentName || 'Tệp')}</span></a>` : ''}
+              ${m.content ? `<div class="saved-card-body">${escapeHtml(m.content)}</div>` : ''}
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--text-muted);">
+                <span>${formatShortRelative(m.createdAt)}</span>
+                <button class="btn btn-soft btn-sm" style="padding:3px 9px;font-size:11.5px;" data-open-saved-conv="${m.conversationId}">Mở đoạn chat</button>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>`;
+
+      list.querySelectorAll('[data-lightbox-src]').forEach((el) => {
+        el.addEventListener('click', () => openLightbox(el.dataset.lightboxSrc));
+      });
+      list.querySelectorAll('[data-remove-saved]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          await api(`/api/saved-messages/${btn.dataset.removeSaved}`, { method: 'DELETE' });
+          state.savedItems = state.savedItems.filter((x) => x.savedId !== Number(btn.dataset.removeSaved));
+          updateSidebarList();
+          showToast('Đã bỏ khỏi kho lưu trữ riêng');
+        });
+      });
+      list.querySelectorAll('[data-open-saved-conv]').forEach((btn) => {
+        btn.addEventListener('click', () => openConversation(Number(btn.dataset.openSavedConv)));
+      });
+      return;
+    }
+
     const filtered = state.vaultItems.filter((item) => {
       if (state.vaultFilter !== 'all' && item.type !== state.vaultFilter) return false;
       if (q) {
@@ -1400,6 +1474,33 @@ function updateSidebarList() {
     list.querySelectorAll('[data-cancel-req]').forEach((b) => {
       b.addEventListener('click', async () => {
         await api(`/api/friends/requests/${b.dataset.cancelReq}`, { method: 'DELETE' });
+      });
+    });
+    return;
+  }
+
+  if (state.contactSubTab === 'blocked') {
+    if (state.blockedUsers.length === 0) {
+      list.innerHTML = `<div class="empty-list">Bạn chưa chặn người dùng nào.</div>`;
+      return;
+    }
+    list.innerHTML = state.blockedUsers.map((u) => `
+      <div class="contact-row">
+        ${renderAvatar(u, 'md', false)}
+        <div class="contact-info">
+          <div class="contact-name">${escapeHtml(u.displayName)}</div>
+          <div class="contact-sub">@${escapeHtml(u.username)} · Đã chặn</div>
+        </div>
+        <div class="contact-actions">
+          <button class="btn btn-secondary btn-sm" data-unblock-user="${u.id}">Bỏ chặn</button>
+        </div>
+      </div>
+    `).join('');
+    list.querySelectorAll('[data-unblock-user]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        await api(`/api/blocks/${btn.dataset.unblockUser}`, { method: 'DELETE' });
+        showToast('Đã bỏ chặn người dùng', 'success');
+        await loadBlockedUsers();
       });
     });
     return;
@@ -1737,12 +1838,15 @@ function updateMessagesView() {
 
     const reactionsHtml = hasReactions ? `<div class="msg-reactions" data-toggle-react-picker="${m.id}" title="${escapeHtml(groupedReactions.map((g) => `${g.emoji} ${g.users.join(', ')}`).join(' • '))}"><span>${groupedReactions.slice(0, 3).map((g) => g.emoji).join('')}</span>${m.reactions.length > 1 ? `<span class="r-count">${m.reactions.length}</span>` : ''}</div>` : '';
 
+    const isPinned = conv.pinnedMessage?.id === m.id;
     const actionsHtml = m.isRecalled ? '' : `
       <div class="msg-actions ${pickerOpen ? 'force-show' : ''}">
         <button class="msg-action-btn" data-open-react="${m.id}" title="Thả cảm xúc"><span class="icon sm">${ICONS.smile}</span></button>
         <button class="msg-action-btn" data-reply-msg="${m.id}" title="Trả lời"><span class="icon sm">${ICONS.reply}</span></button>
-        <button class="msg-action-btn" data-pin-msg="${m.id}" title="Ghim tin nhắn"><span class="icon sm">${ICONS.pin}</span></button>
-        ${isMe ? `<button class="msg-action-btn danger" data-recall-msg="${m.id}" title="Thu hồi"><span class="icon sm">${ICONS.undo}</span></button>` : ''}
+        <button class="msg-action-btn ${isPinned ? 'saved' : ''}" data-pin-msg="${m.id}" title="${isPinned ? 'Bỏ ghim tin nhắn' : 'Ghim tin nhắn'}"><span class="icon sm">${ICONS.pin}</span></button>
+        <button class="msg-action-btn ${m.isSaved ? 'saved' : ''}" data-save-msg="${m.id}" title="${m.isSaved ? 'Bỏ khỏi kho lưu trữ riêng' : 'Lưu vào kho riêng'}"><span class="icon sm">${ICONS.bookmark}</span></button>
+        ${isMe ? `<button class="msg-action-btn danger" data-recall-msg="${m.id}" title="Thu hồi với mọi người"><span class="icon sm">${ICONS.undo}</span></button>` : ''}
+        <button class="msg-action-btn danger" data-delete-msg="${m.id}" title="Xóa tin nhắn phía tôi"><span class="icon sm">${ICONS.trash}</span></button>
       </div>
     `;
 
@@ -1825,9 +1929,27 @@ function updateMessagesView() {
 
   container.querySelectorAll('[data-pin-msg]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      const mid = Number(btn.dataset.pinMsg);
+      const alreadyPinned = conv.pinnedMessage?.id === mid;
       try {
-        await api(`/api/conversations/${conv.id}/pin`, { method: 'POST', body: { messageId: Number(btn.dataset.pinMsg) } });
-        showToast('Đã ghim tin nhắn!', 'success');
+        await api(`/api/conversations/${conv.id}/pin`, { method: 'POST', body: { messageId: alreadyPinned ? null : mid } });
+        showToast(alreadyPinned ? 'Đã bỏ ghim tin nhắn' : 'Đã ghim tin nhắn!', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+  });
+
+  container.querySelectorAll('[data-save-msg]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const mid = Number(btn.dataset.saveMsg);
+      try {
+        const res = await api(`/api/messages/${mid}/save`, { method: 'POST' });
+        const target = msgs.find((x) => x.id === mid);
+        if (target) target.isSaved = Boolean(res.saved);
+        updateMessagesView();
+        if (state.railTab === 'vault') loadVaultMedia();
+        showToast(res.saved ? 'Đã đưa tin nhắn vào kho lưu trữ riêng!' : 'Đã bỏ khỏi kho lưu trữ riêng', res.saved ? 'success' : 'info');
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -1836,9 +1958,25 @@ function updateMessagesView() {
 
   container.querySelectorAll('[data-recall-msg]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      if (!confirm('Bạn có chắc muốn thu hồi tin nhắn này?')) return;
+      if (!confirm('Bạn có chắc muốn thu hồi tin nhắn này với mọi người?')) return;
       try {
         await api(`/api/messages/${btn.dataset.recallMsg}/recall`, { method: 'POST' });
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+  });
+
+  container.querySelectorAll('[data-delete-msg]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!confirm('Xóa tin nhắn này khỏi lịch sử của riêng bạn?')) return;
+      const mid = Number(btn.dataset.deleteMsg);
+      try {
+        await api(`/api/messages/${mid}`, { method: 'DELETE' });
+        const listMsgs = state.messagesByConv.get(conv.id) || [];
+        state.messagesByConv.set(conv.id, listMsgs.filter((x) => x.id !== mid));
+        updateMessagesView();
+        showToast('Đã xóa tin nhắn');
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -1876,6 +2014,24 @@ function renderComposer() {
   const wrap = document.getElementById('composer-wrap');
   const conv = getActiveConv();
   if (!wrap || !conv) return;
+
+  if (conv.type === 'direct' && (conv.blockedByMe || conv.blockedMe)) {
+    wrap.innerHTML = `
+      <div class="blocked-banner">
+        <span>${conv.blockedByMe ? 'Bạn đã chặn tin nhắn từ người này.' : 'Bạn hiện không thể gửi tin nhắn cho người dùng này.'}</span>
+        ${conv.blockedByMe ? `<button class="btn btn-secondary btn-sm" id="btn-composer-unblock">Bỏ chặn</button>` : ''}
+      </div>
+    `;
+    document.getElementById('btn-composer-unblock')?.addEventListener('click', async () => {
+      try {
+        await api(`/api/blocks/${conv.otherUser.id}`, { method: 'DELETE' });
+        showToast('Đã bỏ chặn người dùng', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+    return;
+  }
 
   const existingDraft = document.getElementById('composer-input')?.value || '';
   const r = state.replyToMsg;
@@ -2179,6 +2335,10 @@ function updateInfoPanel() {
             <span class="qa-circle"><span class="icon sm">${ICONS.search}</span></span>
             <span>Tìm tin</span>
           </button>
+          <button class="quick-action" id="qa-block">
+            <span class="qa-circle" style="${conv.blockedByMe ? 'background:var(--danger-soft);color:var(--danger);' : ''}"><span class="icon sm">${ICONS.ban}</span></span>
+            <span>${conv.blockedByMe ? 'Bỏ chặn' : 'Chặn'}</span>
+          </button>
         `}
       </div>
     </div>
@@ -2227,14 +2387,18 @@ function updateInfoPanel() {
           `).join('')}
     </div>
 
-    ${isGroup ? `
-      <div class="info-section" style="border-bottom:none;">
-        <button class="btn btn-danger btn-block" id="btn-leave-group">
-          <span class="icon sm">${ICONS.trash}</span>
+    <div class="info-section" style="border-bottom:none;display:grid;gap:8px;">
+      ${isGroup ? `
+        <button class="btn btn-secondary btn-block" id="btn-leave-group">
+          <span class="icon sm">${ICONS.logout}</span>
           Rời khỏi nhóm
         </button>
-      </div>
-    ` : ''}
+      ` : ''}
+      <button class="btn btn-danger btn-block" id="btn-delete-conv">
+        <span class="icon sm">${ICONS.trash}</span>
+        Xóa đoạn chat
+      </button>
+    </div>
   `;
 
   document.getElementById('btn-close-info')?.addEventListener('click', () => {
@@ -2259,6 +2423,36 @@ function updateInfoPanel() {
     updateChatHeader();
     updateChatSearchBar();
     setTimeout(() => document.getElementById('chat-search-input')?.focus(), 40);
+  });
+
+  document.getElementById('qa-block')?.addEventListener('click', async () => {
+    if (!conv.otherUser) return;
+    const isBlocked = Boolean(conv.blockedByMe);
+    if (!isBlocked && !confirm(`Chặn tin nhắn từ ${conv.otherUser.displayName}?`)) return;
+    try {
+      if (isBlocked) {
+        await api(`/api/blocks/${conv.otherUser.id}`, { method: 'DELETE' });
+        showToast('Đã bỏ chặn người dùng', 'success');
+      } else {
+        await api('/api/blocks', { method: 'POST', body: { userId: conv.otherUser.id } });
+        showToast('Đã chặn tin nhắn từ người dùng này');
+      }
+      if (state.railTab === 'contacts' && state.contactSubTab === 'blocked') {
+        loadBlockedUsers();
+      }
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('btn-delete-conv')?.addEventListener('click', async () => {
+    if (!confirm(`Xóa toàn bộ đoạn chat "${conv.name}" khỏi danh sách của bạn?`)) return;
+    try {
+      await api(`/api/conversations/${conv.id}`, { method: 'DELETE' });
+      showToast('Đã xóa đoạn chat');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
   });
 
   document.getElementById('qa-rename')?.addEventListener('click', () => {

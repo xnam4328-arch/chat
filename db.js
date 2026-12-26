@@ -137,6 +137,34 @@ db.exec(`
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
   );
 
+  CREATE TABLE IF NOT EXISTS deleted_messages (
+    message_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    deleted_at INTEGER NOT NULL,
+    PRIMARY KEY (message_id, user_id),
+    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS blocked_users (
+    blocker_id INTEGER NOT NULL,
+    blocked_id INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (blocker_id, blocked_id),
+    FOREIGN KEY (blocker_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (blocked_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS saved_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (user_id, message_id),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+  );
+
   CREATE INDEX IF NOT EXISTS idx_messages_conv_id ON messages(conversation_id, id DESC);
   CREATE INDEX IF NOT EXISTS idx_conv_members_user ON conversation_members(user_id);
   CREATE INDEX IF NOT EXISTS idx_friend_req_receiver ON friend_requests(receiver_id, status);
@@ -144,9 +172,10 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_moments_created ON moments(id DESC);
   CREATE INDEX IF NOT EXISTS idx_moments_user ON moments(user_id, id DESC);
   CREATE INDEX IF NOT EXISTS idx_email_verif_email ON email_verifications(email, used, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_saved_messages_user ON saved_messages(user_id, id DESC);
 `);
 
-// Safe migration for existing SQLite databases created before email verification
+// Safe migration for existing SQLite databases created before email verification / delete / block
 const userCols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
 if (!userCols.includes('email')) {
   db.exec('ALTER TABLE users ADD COLUMN email TEXT;');
@@ -154,6 +183,13 @@ if (!userCols.includes('email')) {
 }
 if (!userCols.includes('email_verified')) {
   db.exec('ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0;');
+}
+const memberCols = db.prepare('PRAGMA table_info(conversation_members)').all().map((c) => c.name);
+if (!memberCols.includes('cleared_before_id')) {
+  db.exec('ALTER TABLE conversation_members ADD COLUMN cleared_before_id INTEGER NOT NULL DEFAULT 0;');
+}
+if (!memberCols.includes('is_hidden')) {
+  db.exec('ALTER TABLE conversation_members ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0;');
 }
 db.prepare(`
   UPDATE users

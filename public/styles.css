@@ -879,6 +879,53 @@ textarea.input { resize: vertical; min-height: 76px; }
   white-space: nowrap;
 }
 
+.saved-list { display: grid; gap: 8px; padding: 4px 2px 12px; }
+.saved-card {
+  padding: 10px 11px;
+  border-radius: 13px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.saved-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.saved-card-sender { font-weight: 700; color: var(--brand); }
+.saved-card-body {
+  font-size: 13.2px;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+.saved-card-img {
+  width: 100%;
+  max-height: 150px;
+  object-fit: cover;
+  border-radius: 9px;
+  cursor: zoom-in;
+}
+
+.blocked-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.msg-action-btn.saved { color: var(--brand); }
+
 /* ==================== CHAT PANE ==================== */
 .chat-pane {
   flex: 1;
