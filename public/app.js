@@ -691,24 +691,22 @@ function renderAuth() {
 
   appEl.innerHTML = `
     <div class="auth-screen">
-      <div class="auth-shell">
-        <div class="auth-hero">
-          <div>
+      <div class="auth-shell auth-shell-3d">
+        <div class="auth-hero auth-hero-dragon">
+          <img class="auth-dragon-bg" src="/images/dragon-3d.jpg" alt="ZChat 3D Dragon" />
+          <div class="auth-dragon-scrim"></div>
+          <div class="auth-hero-top">
             <div class="brand-mark">
               <div class="brand-badge">Z</div>
               <span>ZChat</span>
             </div>
             <h1>Kết nối tức thì,<br/>nhắn tin mượt mà</h1>
-            <p>Ứng dụng nhắn tin cá nhân thời gian thực kết hợp kính mờ hiện đại, thanh điều hướng tối ưu và khoảnh khắc Locket dành riêng cho điện thoại.</p>
-            <div class="auth-features">
-              <div class="auth-feature">⚡ Nhắn tin real-time, bong bóng dịu mắt kiểu Zalo</div>
-              <div class="auth-feature">📧 Xác nhận email khi đăng ký, lưu trạng thái vĩnh viễn</div>
-              <div class="auth-feature">📸 Chụp ảnh Locket tức thì trên điện thoại & bảng tin bạn bè</div>
-              <div class="auth-feature">🎨 Tự do đổi màu sắc & ẩn/hiện nút thanh công cụ</div>
-            </div>
+            <p>Nhắn tin thời gian thực, gọi thoại & video, cùng khoảnh khắc Locket dành riêng cho điện thoại.</p>
           </div>
-          <div style="font-size:12px;opacity:.76;position:relative;z-index:1;">
-            Dữ liệu lưu cục bộ trên máy bằng SQLite.
+          <div class="auth-features">
+            <div class="auth-feature">⚡ Nhắn tin real-time, bong bóng dịu mắt</div>
+            <div class="auth-feature">📧 Xác nhận email khi đăng ký tài khoản</div>
+            <div class="auth-feature">📸 Chụp ảnh Locket tức thì & gọi video</div>
           </div>
         </div>
 
@@ -754,15 +752,15 @@ function renderAuth() {
               ${!isLogin ? `
                 <div class="form-group">
                   <label>Tên hiển thị</label>
-                  <input class="input" name="displayName" placeholder="Ví dụ: Nguyễn Minh" required minlength="2" maxlength="40" />
+                  <input class="input" name="displayName" placeholder="Nhập tên hiển thị" required minlength="2" maxlength="40" />
                 </div>
                 <div class="form-group">
                   <label>Email</label>
-                  <input class="input" name="email" type="email" placeholder="example@gmail.com" required autocomplete="email" />
+                  <input class="input" name="email" type="email" placeholder="Nhập địa chỉ email" required autocomplete="email" />
                 </div>
                 <div class="form-group">
                   <label>Tên đăng nhập</label>
-                  <input class="input" name="username" placeholder="ví dụ: minhnguyen" required autocomplete="username" />
+                  <input class="input" name="username" placeholder="Nhập tên đăng nhập" required autocomplete="username" />
                 </div>
               ` : `
                 <div class="form-group">
