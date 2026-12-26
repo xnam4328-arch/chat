@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: zchat
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: ZCHAT_SECRET
+        generateValue: true

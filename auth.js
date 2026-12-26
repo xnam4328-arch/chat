@@ -4,7 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SECRET_PATH = path.join(__dirname, 'data', '.secret');
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const SECRET_PATH = path.join(DATA_DIR, '.secret');
 
 function loadOrCreateSecret() {
   if (process.env.ZCHAT_SECRET && process.env.ZCHAT_SECRET.length >= 16) {

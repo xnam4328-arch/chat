@@ -11,7 +11,7 @@ import { hashPassword, verifyPassword, signToken, verifyToken, extractToken } fr
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const UPLOADS_DIR = path.join(__dirname, 'uploads');
+const UPLOADS_DIR = process.env.UPLOADS_DIR || path.join(__dirname, 'uploads');
 
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
@@ -550,7 +550,11 @@ function pickRandomColor(seed = '') {
   return AVATAR_COLORS[hash % AVATAR_COLORS.length];
 }
 
-// ==================== AUTH ROUTES ====================
+// ==================== HEALTH & AUTH ROUTES ====================
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, uptime: Math.floor(process.uptime()) });
+});
 
 function createEmailVerificationCode(userId, email) {
   const code = String(crypto.randomInt(100000, 1000000));

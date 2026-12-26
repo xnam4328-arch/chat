@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { hashPassword } from './auth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_PATH = path.join(DATA_DIR, 'zchat.db');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
