@@ -110,19 +110,21 @@ function isUserOnline(userId) {
 
 function getUserRow(id) {
   return db.prepare(`
-    SELECT id, username, email, email_verified, display_name, bio, avatar_color, avatar_url, last_seen_at, created_at
+    SELECT id, username, email, email_verified, phone, display_name, bio, avatar_color, avatar_url, last_seen_at, created_at
     FROM users WHERE id = ?
   `).get(id);
 }
 
-function serializeUser(row) {
+function serializeUser(row, nickname = null) {
   if (!row) return null;
   return {
     id: row.id,
     username: row.username,
     email: row.email || null,
     emailVerified: Boolean(row.email_verified),
+    phone: row.phone || '',
     displayName: row.display_name,
+    nickname: nickname || null,
     bio: row.bio || '',
     avatarColor: row.avatar_color || '#0EA5E9',
     avatarUrl: row.avatar_url || null,
@@ -130,6 +132,13 @@ function serializeUser(row) {
     online: isUserOnline(row.id),
     createdAt: row.created_at,
   };
+}
+
+function getNicknameMap(ownerId) {
+  const rows = db.prepare('SELECT target_id, nickname FROM user_nicknames WHERE owner_id = ?').all(ownerId);
+  const map = new Map();
+  for (const r of rows) map.set(r.target_id, r.nickname);
+  return map;
 }
 
 function isMember(conversationId, userId) {
@@ -258,8 +267,9 @@ function serializeConversationForUser(conversationId, userId) {
   const meMember = memberRows.find((m) => m.id === userId);
   if (!meMember) return null;
 
+  const nickMap = getNicknameMap(userId);
   const members = memberRows.map((m) => ({
-    ...serializeUser(m),
+    ...serializeUser(m, nickMap.get(m.id) || null),
     role: m.role,
     lastReadMessageId: m.last_read_message_id,
     joinedAt: m.joined_at,
@@ -268,6 +278,10 @@ function serializeConversationForUser(conversationId, userId) {
   const otherUser = conv.type === 'direct'
     ? members.find((m) => m.id !== userId) || members[0]
     : null;
+
+  const isFriend = otherUser
+    ? Boolean(db.prepare('SELECT 1 FROM friendships WHERE user_id = ? AND friend_id = ?').get(userId, otherUser.id))
+    : false;
 
   const clearedBefore = meMember.cleared_before_id || 0;
 
@@ -304,10 +318,11 @@ function serializeConversationForUser(conversationId, userId) {
   return {
     id: conv.id,
     type: conv.type,
-    name: conv.type === 'group' ? conv.name : (otherUser?.displayName || 'Người dùng'),
+    name: conv.type === 'group' ? conv.name : (otherUser?.nickname || otherUser?.displayName || 'Người dùng'),
     avatarColor: conv.type === 'group' ? conv.avatar_color : (otherUser?.avatarColor || '#0EA5E9'),
     avatarUrl: conv.type === 'group' ? (conv.avatar_url || null) : (otherUser?.avatarUrl || null),
     otherUser,
+    isFriend,
     members,
     memberCount: members.length,
     myRole: meMember.role,
@@ -453,13 +468,14 @@ function getRelationshipStatus(meId, targetId) {
 }
 
 function getFriendsPayload(userId) {
+  const nickMap = getNicknameMap(userId);
   const friends = db.prepare(`
-    SELECT u.id, u.username, u.display_name, u.bio, u.avatar_color, u.avatar_url, u.last_seen_at, u.created_at
+    SELECT u.id, u.username, u.email, u.email_verified, u.phone, u.display_name, u.bio, u.avatar_color, u.avatar_url, u.last_seen_at, u.created_at
     FROM friendships f
     JOIN users u ON u.id = f.friend_id
     WHERE f.user_id = ?
     ORDER BY u.display_name COLLATE NOCASE ASC
-  `).all(userId).map(serializeUser);
+  `).all(userId).map((r) => serializeUser(r, nickMap.get(r.id) || null));
 
   const incoming = db.prepare(`
     SELECT fr.id, fr.created_at,
@@ -697,6 +713,12 @@ app.put('/api/users/me', requireAuth, (req, res) => {
   const bio = req.body?.bio !== undefined
     ? String(req.body.bio).trim().slice(0, 160)
     : req.user.bio;
+  const phone = req.body?.phone !== undefined
+    ? String(req.body.phone).trim().slice(0, 20)
+    : (req.user.phone || '');
+  const email = req.body?.email !== undefined
+    ? String(req.body.email).trim().toLowerCase()
+    : (req.user.email || '');
   const avatarColor = req.body?.avatarColor && /^#[0-9a-fA-F]{6}$/.test(req.body.avatarColor)
     ? req.body.avatarColor
     : req.user.avatar_color;
@@ -705,14 +727,81 @@ app.put('/api/users/me', requireAuth, (req, res) => {
     res.status(400).json({ error: 'Tên hiển thị từ 2 đến 40 ký tự' });
     return;
   }
+  if (phone && !/^[0-9+\-\s().]{7,20}$/.test(phone)) {
+    res.status(400).json({ error: 'Số điện thoại không hợp lệ' });
+    return;
+  }
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    res.status(400).json({ error: 'Email không hợp lệ' });
+    return;
+  }
+  if (email && email !== (req.user.email || '').toLowerCase()) {
+    const dup = db.prepare('SELECT id FROM users WHERE email = ? AND id != ?').get(email, req.userId);
+    if (dup) {
+      res.status(409).json({ error: 'Email này đã được tài khoản khác sử dụng' });
+      return;
+    }
+  }
 
   db.prepare(`
-    UPDATE users SET display_name = ?, bio = ?, avatar_color = ? WHERE id = ?
-  `).run(displayName, bio, avatarColor, req.userId);
+    UPDATE users SET display_name = ?, bio = ?, phone = ?, email = ?, avatar_color = ? WHERE id = ?
+  `).run(displayName, bio, phone, email || null, avatarColor, req.userId);
 
   const updated = serializeUser(getUserRow(req.userId));
   io.emit('user:updated', updated);
   res.json({ user: updated });
+});
+
+app.put('/api/users/me/password', requireAuth, (req, res) => {
+  const currentPassword = String(req.body?.currentPassword || '');
+  const newPassword = String(req.body?.newPassword || '');
+
+  if (newPassword.length < 6) {
+    res.status(400).json({ error: 'Mật khẩu mới phải có ít nhất 6 ký tự' });
+    return;
+  }
+
+  const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(req.userId);
+  if (!row || !verifyPassword(currentPassword, row.password_hash)) {
+    res.status(400).json({ error: 'Mật khẩu hiện tại không đúng' });
+    return;
+  }
+
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(newPassword), req.userId);
+  res.json({ ok: true });
+});
+
+app.put('/api/nicknames/:targetUserId', requireAuth, (req, res) => {
+  const targetId = Number(req.params.targetUserId);
+  if (!targetId || targetId === req.userId) {
+    res.status(400).json({ error: 'Người dùng không hợp lệ' });
+    return;
+  }
+  const target = getUserRow(targetId);
+  if (!target) {
+    res.status(404).json({ error: 'Không tìm thấy người dùng' });
+    return;
+  }
+
+  const nickname = String(req.body?.nickname || '').trim().slice(0, 40);
+  if (!nickname) {
+    db.prepare('DELETE FROM user_nicknames WHERE owner_id = ? AND target_id = ?').run(req.userId, targetId);
+  } else {
+    db.prepare(`
+      INSERT INTO user_nicknames (owner_id, target_id, nickname, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(owner_id, target_id) DO UPDATE SET nickname = excluded.nickname, updated_at = excluded.updated_at
+    `).run(req.userId, targetId, nickname, Date.now());
+  }
+
+  const key = makeDirectKey(req.userId, targetId);
+  const conv = db.prepare('SELECT id FROM conversations WHERE direct_key = ?').get(key);
+  if (conv) {
+    const updatedConv = serializeConversationForUser(conv.id, req.userId);
+    if (updatedConv) io.to(`user:${req.userId}`).emit('conversation:updated', updatedConv);
+  }
+  io.to(`user:${req.userId}`).emit('friend:update');
+  res.json({ ok: true, targetUserId: targetId, nickname: nickname || null });
 });
 
 app.post('/api/users/me/avatar', requireAuth, (req, res) => {
@@ -852,6 +941,9 @@ app.delete('/api/friends/requests/:id', requireAuth, (req, res) => {
 app.delete('/api/friends/:friendId', requireAuth, (req, res) => {
   const friendId = Number(req.params.friendId);
   db.prepare('DELETE FROM friendships WHERE (user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)').run(req.userId, friendId, friendId, req.userId);
+  const key = makeDirectKey(req.userId, friendId);
+  const conv = db.prepare('SELECT id FROM conversations WHERE direct_key = ?').get(key);
+  if (conv) emitConversationUpdateToMembers(conv.id);
   io.to(`user:${req.userId}`).emit('friend:update');
   io.to(`user:${friendId}`).emit('friend:update');
   res.json({ ok: true });
@@ -1830,6 +1922,55 @@ io.on('connection', (socket) => {
         messageId: msgId,
       });
     }
+  });
+
+  // WebRTC 1-1 Audio / Video Call Signaling
+  socket.on('call:offer', ({ toUserId, callType, offer, conversationId } = {}, ack) => {
+    const targetId = Number(toUserId);
+    if (!targetId || targetId === uid) {
+      if (typeof ack === 'function') ack({ ok: false, error: 'Người nhận không hợp lệ' });
+      return;
+    }
+    if (isBlockedBetween(uid, targetId)) {
+      if (typeof ack === 'function') ack({ ok: false, error: 'Không thể gọi cho người dùng này' });
+      return;
+    }
+    if (!isUserOnline(targetId)) {
+      if (typeof ack === 'function') ack({ ok: false, error: 'Người dùng hiện đang ngoại tuyến' });
+      return;
+    }
+    const caller = serializeUser(getUserRow(uid));
+    io.to(`user:${targetId}`).emit('call:incoming', {
+      fromUser: caller,
+      callType: callType === 'video' ? 'video' : 'audio',
+      offer,
+      conversationId: Number(conversationId) || null,
+    });
+    if (typeof ack === 'function') ack({ ok: true });
+  });
+
+  socket.on('call:answer', ({ toUserId, answer } = {}) => {
+    const targetId = Number(toUserId);
+    if (!targetId) return;
+    io.to(`user:${targetId}`).emit('call:answered', { fromUserId: uid, answer });
+  });
+
+  socket.on('call:ice', ({ toUserId, candidate } = {}) => {
+    const targetId = Number(toUserId);
+    if (!targetId || !candidate) return;
+    io.to(`user:${targetId}`).emit('call:ice', { fromUserId: uid, candidate });
+  });
+
+  socket.on('call:reject', ({ toUserId, reason } = {}) => {
+    const targetId = Number(toUserId);
+    if (!targetId) return;
+    io.to(`user:${targetId}`).emit('call:rejected', { fromUserId: uid, reason: reason || 'rejected' });
+  });
+
+  socket.on('call:end', ({ toUserId } = {}) => {
+    const targetId = Number(toUserId);
+    if (!targetId) return;
+    io.to(`user:${targetId}`).emit('call:ended', { fromUserId: uid });
   });
 
   socket.on('disconnect', () => {

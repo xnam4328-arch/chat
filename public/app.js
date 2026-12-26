@@ -1,6 +1,7 @@
 import { api, getToken, setToken, uploadFile, uploadAvatar } from './api.js';
 import { ICONS } from './icons.js';
 import { createLocketController } from './locket.js';
+import { createCallController } from './call.js';
 import {
   REACTIONS,
   EMOJI_LIST,
@@ -136,6 +137,11 @@ const locket = createLocketController({
   onBadgeChange: () => {
     updateNavBadges();
   },
+});
+
+const callMgr = createCallController({
+  getSocket: () => state.socket,
+  onToast: (msg, type) => showToast(msg, type),
 });
 
 function hexToRgb(hex) {
@@ -491,6 +497,12 @@ function connectSocket() {
   socket.on('moment:new', (moment) => locket.handleMomentNew(moment));
   socket.on('moment:reaction', (payload) => locket.handleMomentReaction(payload));
   socket.on('moment:deleted', (payload) => locket.handleMomentDeleted(payload));
+
+  socket.on('call:incoming', (payload) => callMgr.handleIncoming(payload));
+  socket.on('call:answered', (payload) => callMgr.handleAnswered(payload));
+  socket.on('call:ice', (payload) => callMgr.handleIce(payload));
+  socket.on('call:rejected', (payload) => callMgr.handleRejected(payload));
+  socket.on('call:ended', () => callMgr.handleEnded());
 }
 
 function sortConversations() {
@@ -656,6 +668,7 @@ async function enterApp(user) {
 }
 
 function logout() {
+  callMgr.endCall(true);
   locket.close();
   disconnectSocket();
   setToken('');
@@ -1430,9 +1443,12 @@ function updateSidebarList() {
 
   if (state.contactSubTab === 'friends') {
     const q = state.sidebarQuery.trim().toLowerCase();
-    const friends = state.friendsData.friends.filter((f) =>
-      !q || f.displayName.toLowerCase().includes(q) || f.username.toLowerCase().includes(q),
-    );
+    const friends = state.friendsData.friends.filter((f) => {
+      if (!q) return true;
+      return f.displayName.toLowerCase().includes(q)
+        || f.username.toLowerCase().includes(q)
+        || (f.nickname && f.nickname.toLowerCase().includes(q));
+    });
     if (friends.length === 0) {
       list.innerHTML = `<div class="empty-list">Chưa có bạn bè. Hãy chuyển sang mục <b>Tìm mới</b> để kết bạn!</div>`;
       return;
@@ -1441,16 +1457,32 @@ function updateSidebarList() {
       <div class="contact-row">
         ${renderAvatar(f, 'md', true)}
         <div class="contact-info">
-          <div class="contact-name">${escapeHtml(f.displayName)}</div>
+          <div class="contact-name">${escapeHtml(f.nickname || f.displayName)}${f.nickname ? ` <span style="font-weight:400;font-size:11.5px;color:var(--text-muted);">(${escapeHtml(f.displayName)})</span>` : ''}</div>
           <div class="contact-sub">${f.online ? 'Đang hoạt động' : escapeHtml(formatLastSeen(f.lastSeenAt))}</div>
         </div>
         <div class="contact-actions">
+          <button class="icon-btn" data-nick-user="${f.id}" data-nick-val="${escapeHtml(f.nickname || '')}" data-nick-name="${escapeHtml(f.displayName)}" title="Đặt biệt danh" style="width:30px;height:30px;"><span class="icon sm">${ICONS.edit}</span></button>
           <button class="btn btn-soft btn-sm" data-msg-user="${f.id}">Nhắn tin</button>
+          <button class="icon-btn" data-unfriend-user="${f.id}" data-unfriend-name="${escapeHtml(f.displayName)}" title="Xóa bạn bè" style="width:30px;height:30px;color:var(--danger);"><span class="icon sm">${ICONS.userMinus}</span></button>
         </div>
       </div>
     `).join('');
     list.querySelectorAll('[data-msg-user]').forEach((b) => {
       b.addEventListener('click', () => startDirectChat(Number(b.dataset.msgUser)));
+    });
+    list.querySelectorAll('[data-nick-user]').forEach((b) => {
+      b.addEventListener('click', () => openNicknameModal(Number(b.dataset.nickUser), b.dataset.nickName, b.dataset.nickVal));
+    });
+    list.querySelectorAll('[data-unfriend-user]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        if (!confirm(`Bạn có chắc muốn xóa kết bạn với ${b.dataset.unfriendName}?`)) return;
+        try {
+          await api(`/api/friends/${b.dataset.unfriendUser}`, { method: 'DELETE' });
+          showToast('Đã xóa bạn bè');
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
     });
     return;
   }
@@ -1652,10 +1684,21 @@ function updateChatHeader() {
       </div>
     </div>
     <div class="chat-header-actions">
+      ${isDirect && !conv.blockedByMe && !conv.blockedMe ? `
+        <button class="icon-btn" id="btn-audio-call" title="Gọi thoại"><span class="icon">${ICONS.phone}</span></button>
+        <button class="icon-btn" id="btn-video-call" title="Gọi video"><span class="icon">${ICONS.video}</span></button>
+      ` : ''}
       <button class="icon-btn ${state.showChatSearch ? 'active' : ''}" id="btn-toggle-chat-search" title="Tìm tin nhắn"><span class="icon">${ICONS.search}</span></button>
       <button class="icon-btn ${state.showInfoPanel ? 'active' : ''}" id="btn-toggle-info" title="Thông tin hội thoại"><span class="icon">${ICONS.info}</span></button>
     </div>
   `;
+
+  document.getElementById('btn-audio-call')?.addEventListener('click', () => {
+    if (conv.otherUser) callMgr.startCall(conv.otherUser, 'audio', conv.id);
+  });
+  document.getElementById('btn-video-call')?.addEventListener('click', () => {
+    if (conv.otherUser) callMgr.startCall(conv.otherUser, 'video', conv.id);
+  });
 
   document.getElementById('btn-mobile-back')?.addEventListener('click', () => {
     state.mobileChatOpen = false;
@@ -2346,7 +2389,9 @@ function updateInfoPanel() {
       <div class="info-sub">
         ${isGroup
           ? `${conv.memberCount} thành viên`
-          : (conv.otherUser?.online ? 'Đang hoạt động' : `@${escapeHtml(conv.otherUser?.username || '')}`)}
+          : (conv.otherUser?.nickname
+              ? `${escapeHtml(conv.otherUser.displayName)} · @${escapeHtml(conv.otherUser.username)}`
+              : (conv.otherUser?.online ? 'Đang hoạt động' : `@${escapeHtml(conv.otherUser?.username || '')}`))}
       </div>
       ${!isGroup && conv.otherUser?.bio ? `<div class="info-bio">${escapeHtml(conv.otherUser.bio)}</div>` : ''}
 
@@ -2365,6 +2410,10 @@ function updateInfoPanel() {
             <span>Thêm TV</span>
           </button>
         ` : `
+          <button class="quick-action" id="qa-nickname">
+            <span class="qa-circle"><span class="icon sm">${ICONS.edit}</span></span>
+            <span>Biệt danh</span>
+          </button>
           <button class="quick-action" id="qa-search">
             <span class="qa-circle"><span class="icon sm">${ICONS.search}</span></span>
             <span>Tìm tin</span>
@@ -2427,7 +2476,12 @@ function updateInfoPanel() {
           <span class="icon sm">${ICONS.logout}</span>
           Rời khỏi nhóm
         </button>
-      ` : ''}
+      ` : (conv.isFriend && conv.otherUser ? `
+        <button class="btn btn-secondary btn-block" id="btn-unfriend-info">
+          <span class="icon sm">${ICONS.userMinus}</span>
+          Xóa kết bạn
+        </button>
+      ` : '')}
       <button class="btn btn-danger btn-block" id="btn-delete-conv">
         <span class="icon sm">${ICONS.trash}</span>
         Xóa đoạn chat
@@ -2447,6 +2501,22 @@ function updateInfoPanel() {
         body: { muted: !conv.muted },
       });
       showToast(!conv.muted ? 'Đã tắt thông báo cuộc trò chuyện' : 'Đã bật thông báo');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('qa-nickname')?.addEventListener('click', () => {
+    if (!conv.otherUser) return;
+    openNicknameModal(conv.otherUser.id, conv.otherUser.displayName, conv.otherUser.nickname || '');
+  });
+
+  document.getElementById('btn-unfriend-info')?.addEventListener('click', async () => {
+    if (!conv.otherUser) return;
+    if (!confirm(`Bạn có chắc muốn xóa kết bạn với ${conv.otherUser.displayName}?`)) return;
+    try {
+      await api(`/api/friends/${conv.otherUser.id}`, { method: 'DELETE' });
+      showToast('Đã xóa kết bạn');
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -2842,52 +2912,30 @@ async function openAddMemberModal(conv) {
   });
 }
 
-function openProfileModal() {
-  if (!state.user) return;
-  let chosenColor = state.user.avatarColor;
-
+function openNicknameModal(targetUserId, originalName, currentNickname = '') {
   modalRoot.innerHTML = `
     <div class="modal-backdrop" id="modal-bg">
-      <div class="modal">
+      <div class="modal" style="max-width:400px;">
         <div class="modal-header">
-          <h3>Hồ sơ cá nhân</h3>
+          <h3>Đặt biệt danh</h3>
           <button class="icon-btn" id="modal-close"><span class="icon">${ICONS.x}</span></button>
         </div>
-        <form id="profile-form">
+        <form id="nickname-form">
           <div class="modal-body">
-            <div class="profile-avatar-edit">
-              <div id="profile-avatar-preview">${renderAvatar({ ...state.user, avatarColor: chosenColor }, 'xl', false)}</div>
-              <div>
-                <div style="font-weight:700;font-size:15px;">@${escapeHtml(state.user.username)}</div>
-                <input type="file" id="avatar-file-input" accept="image/*" hidden />
-                <button type="button" class="btn btn-soft btn-sm" id="btn-upload-avatar" style="margin-top:8px;">
-                  <span class="icon sm">${ICONS.camera}</span>Đổi ảnh đại diện
-                </button>
-              </div>
-            </div>
-
-            <div class="form-group">
-              <label>Tên hiển thị</label>
-              <input class="input" name="displayName" value="${escapeHtml(state.user.displayName)}" required minlength="2" maxlength="40" />
-            </div>
-
-            <div class="form-group">
-              <label>Tiểu sử</label>
-              <textarea class="input" name="bio" maxlength="160" placeholder="Giới thiệu ngắn về bạn...">${escapeHtml(state.user.bio || '')}</textarea>
-            </div>
-
-            <div class="form-group">
-              <label>Màu nền avatar</label>
-              <div class="color-swatches">
-                ${AVATAR_COLORS.map((c) => `
-                  <button type="button" class="color-swatch ${c.toLowerCase() === chosenColor.toLowerCase() ? 'active' : ''}" data-color="${c}" style="background:${c}"></button>
-                `).join('')}
-              </div>
+            <p style="font-size:13px;color:var(--text-secondary);margin-bottom:12px;">
+              Đặt biệt danh gợi nhớ cho <b>${escapeHtml(originalName)}</b> (chỉ mình bạn nhìn thấy). Để trống nếu muốn dùng lại tên gốc.
+            </p>
+            <div class="form-group" style="margin-bottom:0;">
+              <label>Biệt danh</label>
+              <input class="input" id="nickname-input" name="nickname" value="${escapeHtml(currentNickname)}" placeholder="Nhập biệt danh..." maxlength="40" />
             </div>
           </div>
-          <div class="modal-footer">
-            <button type="button" class="btn btn-secondary" id="modal-cancel">Hủy</button>
-            <button type="submit" class="btn btn-primary">Lưu thay đổi</button>
+          <div class="modal-footer" style="justify-content:space-between;">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-clear-nick">Xóa biệt danh</button>
+            <div style="display:flex;gap:8px;">
+              <button type="button" class="btn btn-secondary" id="modal-cancel">Hủy</button>
+              <button type="submit" class="btn btn-primary">Lưu</button>
+            </div>
           </div>
         </form>
       </div>
@@ -2898,6 +2946,129 @@ function openProfileModal() {
   document.getElementById('modal-cancel')?.addEventListener('click', closeModal);
   document.getElementById('modal-bg')?.addEventListener('click', (e) => {
     if (e.target.id === 'modal-bg') closeModal();
+  });
+
+  async function saveNick(nick) {
+    try {
+      await api(`/api/nicknames/${targetUserId}`, { method: 'PUT', body: { nickname: nick } });
+      closeModal();
+      showToast(nick ? 'Đã lưu biệt danh!' : 'Đã khôi phục tên gốc', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  document.getElementById('btn-clear-nick')?.addEventListener('click', () => saveNick(''));
+  document.getElementById('nickname-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const val = String(new FormData(e.target).get('nickname') || '').trim();
+    saveNick(val);
+  });
+  setTimeout(() => document.getElementById('nickname-input')?.focus(), 40);
+}
+
+function openProfileModal(activeTab = 'info') {
+  if (!state.user) return;
+  let chosenColor = state.user.avatarColor;
+  const isPassTab = activeTab === 'password';
+
+  modalRoot.innerHTML = `
+    <div class="modal-backdrop" id="modal-bg">
+      <div class="modal">
+        <div class="modal-header">
+          <h3>Thông tin cá nhân</h3>
+          <button class="icon-btn" id="modal-close"><span class="icon">${ICONS.x}</span></button>
+        </div>
+
+        <div style="padding:12px 18px 0;">
+          <div class="auth-tabs" style="margin-bottom:0;">
+            <button type="button" class="auth-tab ${!isPassTab ? 'active' : ''}" data-ptab="info">Hồ sơ & Liên hệ</button>
+            <button type="button" class="auth-tab ${isPassTab ? 'active' : ''}" data-ptab="password">Đổi mật khẩu</button>
+          </div>
+        </div>
+
+        ${isPassTab ? `
+          <form id="password-form">
+            <div class="modal-body">
+              <div class="form-group">
+                <label>Mật khẩu hiện tại</label>
+                <input class="input" name="currentPassword" type="password" required placeholder="Nhập mật khẩu hiện tại" autocomplete="current-password" />
+              </div>
+              <div class="form-group">
+                <label>Mật khẩu mới</label>
+                <input class="input" name="newPassword" type="password" required minlength="6" placeholder="Tối thiểu 6 ký tự" autocomplete="new-password" />
+              </div>
+              <div class="form-group" style="margin-bottom:0;">
+                <label>Xác nhận mật khẩu mới</label>
+                <input class="input" name="confirmPassword" type="password" required minlength="6" placeholder="Nhập lại mật khẩu mới" autocomplete="new-password" />
+              </div>
+            </div>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-secondary" id="modal-cancel">Hủy</button>
+              <button type="submit" class="btn btn-primary">Cập nhật mật khẩu</button>
+            </div>
+          </form>
+        ` : `
+          <form id="profile-form">
+            <div class="modal-body">
+              <div class="profile-avatar-edit">
+                <div id="profile-avatar-preview">${renderAvatar({ ...state.user, avatarColor: chosenColor }, 'xl', false)}</div>
+                <div>
+                  <div style="font-weight:700;font-size:15px;">@${escapeHtml(state.user.username)}</div>
+                  <input type="file" id="avatar-file-input" accept="image/*" hidden />
+                  <button type="button" class="btn btn-soft btn-sm" id="btn-upload-avatar" style="margin-top:8px;">
+                    <span class="icon sm">${ICONS.camera}</span>Đổi ảnh đại diện
+                  </button>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label>Tên hiển thị</label>
+                <input class="input" name="displayName" value="${escapeHtml(state.user.displayName)}" required minlength="2" maxlength="40" />
+              </div>
+
+              <div class="form-group">
+                <label>Email</label>
+                <input class="input" name="email" type="email" value="${escapeHtml(state.user.email || '')}" placeholder="example@gmail.com" />
+              </div>
+
+              <div class="form-group">
+                <label>Số điện thoại</label>
+                <input class="input" name="phone" type="tel" value="${escapeHtml(state.user.phone || '')}" placeholder="Ví dụ: 0912345678" maxlength="20" />
+              </div>
+
+              <div class="form-group">
+                <label>Tiểu sử</label>
+                <textarea class="input" name="bio" maxlength="160" placeholder="Giới thiệu ngắn về bạn...">${escapeHtml(state.user.bio || '')}</textarea>
+              </div>
+
+              <div class="form-group" style="margin-bottom:0;">
+                <label>Màu nền avatar</label>
+                <div class="color-swatches">
+                  ${AVATAR_COLORS.map((c) => `
+                    <button type="button" class="color-swatch ${c.toLowerCase() === chosenColor.toLowerCase() ? 'active' : ''}" data-color="${c}" style="background:${c}"></button>
+                  `).join('')}
+                </div>
+              </div>
+            </div>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-secondary" id="modal-cancel">Hủy</button>
+              <button type="submit" class="btn btn-primary">Lưu thay đổi</button>
+            </div>
+          </form>
+        `}
+      </div>
+    </div>
+  `;
+
+  document.getElementById('modal-close')?.addEventListener('click', closeModal);
+  document.getElementById('modal-cancel')?.addEventListener('click', closeModal);
+  document.getElementById('modal-bg')?.addEventListener('click', (e) => {
+    if (e.target.id === 'modal-bg') closeModal();
+  });
+
+  modalRoot.querySelectorAll('[data-ptab]').forEach((btn) => {
+    btn.addEventListener('click', () => openProfileModal(btn.dataset.ptab));
   });
 
   modalRoot.querySelectorAll('[data-color]').forEach((sw) => {
@@ -2936,6 +3107,8 @@ function openProfileModal() {
         method: 'PUT',
         body: {
           displayName: String(fd.get('displayName') || '').trim(),
+          email: String(fd.get('email') || '').trim(),
+          phone: String(fd.get('phone') || '').trim(),
           bio: String(fd.get('bio') || '').trim(),
           avatarColor: chosenColor,
         },
@@ -2943,7 +3116,29 @@ function openProfileModal() {
       state.user = res.user;
       closeModal();
       updateNavBadges();
-      showToast('Đã lưu hồ sơ!', 'success');
+      showToast('Đã lưu thông tin cá nhân!', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('password-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const currentPassword = String(fd.get('currentPassword') || '');
+    const newPassword = String(fd.get('newPassword') || '');
+    const confirmPassword = String(fd.get('confirmPassword') || '');
+    if (newPassword !== confirmPassword) {
+      showToast('Mật khẩu xác nhận không khớp', 'error');
+      return;
+    }
+    try {
+      await api('/api/users/me/password', {
+        method: 'PUT',
+        body: { currentPassword, newPassword },
+      });
+      closeModal();
+      showToast('Đổi mật khẩu thành công!', 'success');
     } catch (err) {
       showToast(err.message, 'error');
     }

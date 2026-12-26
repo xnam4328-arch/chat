@@ -21,6 +21,7 @@ db.exec(`
     username TEXT NOT NULL UNIQUE COLLATE NOCASE,
     email TEXT UNIQUE COLLATE NOCASE,
     email_verified INTEGER NOT NULL DEFAULT 0,
+    phone TEXT NOT NULL DEFAULT '',
     display_name TEXT NOT NULL,
     password_hash TEXT NOT NULL,
     bio TEXT NOT NULL DEFAULT '',
@@ -28,6 +29,16 @@ db.exec(`
     avatar_url TEXT,
     last_seen_at INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS user_nicknames (
+    owner_id INTEGER NOT NULL,
+    target_id INTEGER NOT NULL,
+    nickname TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (owner_id, target_id),
+    FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (target_id) REFERENCES users(id) ON DELETE CASCADE
   );
 
   CREATE TABLE IF NOT EXISTS email_verifications (
@@ -183,6 +194,9 @@ if (!userCols.includes('email')) {
 }
 if (!userCols.includes('email_verified')) {
   db.exec('ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0;');
+}
+if (!userCols.includes('phone')) {
+  db.exec("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT '';");
 }
 const memberCols = db.prepare('PRAGMA table_info(conversation_members)').all().map((c) => c.name);
 if (!memberCols.includes('cleared_before_id')) {

@@ -926,6 +926,119 @@ textarea.input { resize: vertical; min-height: 76px; }
 
 .msg-action-btn.saved { color: var(--brand); }
 
+/* ==================== WEBRTC CALL OVERLAY ==================== */
+.call-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 130;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(7, 13, 24, 0.84);
+  backdrop-filter: blur(12px);
+}
+.call-overlay.open { display: flex; }
+
+.call-card {
+  width: 100%;
+  max-width: 390px;
+  border-radius: 28px;
+  background: linear-gradient(160deg, #0f1c33 0%, #162442 100%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #fff;
+  padding: 32px 24px 26px;
+  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 24px;
+}
+.call-card.video-mode {
+  max-width: 560px;
+  padding: 16px;
+  gap: 16px;
+}
+
+.call-audio-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  padding: 14px 0;
+}
+.call-pulse-ring {
+  padding: 8px;
+  border-radius: 50%;
+  background: rgba(14, 165, 233, 0.22);
+  box-shadow: 0 0 0 12px rgba(14, 165, 233, 0.08);
+}
+.call-peer-name { font-size: 20px; font-weight: 700; }
+.call-status-text { font-size: 14px; color: rgba(226, 232, 240, 0.78); }
+
+.call-video-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  border-radius: 20px;
+  overflow: hidden;
+  background: #070d18;
+}
+.call-remote-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.call-local-video {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  width: 120px;
+  aspect-ratio: 4 / 3;
+  border-radius: 12px;
+  object-fit: cover;
+  border: 2px solid rgba(255, 255, 255, 0.4);
+  background: #111827;
+  transform: scaleX(-1);
+}
+.call-video-overlay-info {
+  position: absolute;
+  top: 12px;
+  left: 14px;
+  padding: 6px 12px;
+  border-radius: 12px;
+  background: rgba(10, 15, 28, 0.6);
+  backdrop-filter: blur(8px);
+}
+.call-video-overlay-info .call-peer-name { font-size: 15px; }
+.call-video-overlay-info .call-status-text { font-size: 12px; }
+
+.call-controls {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+}
+.call-btn {
+  width: 54px;
+  height: 54px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.12s, background 0.15s;
+}
+.call-btn:hover { transform: scale(1.06); background: rgba(255, 255, 255, 0.24); }
+.call-btn.active { background: #ffffff; color: #0f172a; }
+.call-btn.accept { background: #10b981; color: #fff; }
+.call-btn.accept:hover { background: #059669; }
+.call-btn.reject { background: #ef4444; color: #fff; }
+.call-btn.reject:hover { background: #dc2626; }
+
 /* ==================== CHAT PANE ==================== */
 .chat-pane {
   flex: 1;
